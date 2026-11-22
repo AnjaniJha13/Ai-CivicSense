@@ -200,11 +200,11 @@ def detect_civic_hazards(pil_img: Image.Image, np_img: np.ndarray) -> dict:
     waste_boxes = []
     if garbage_model:
         try:
-            g_res = garbage_model.predict(source=pil_img, conf=0.20, verbose=False)
+            g_res = garbage_model.predict(source=pil_img, conf=0.38, verbose=False)
             if g_res and len(g_res) > 0 and g_res[0].boxes:
                 for b in g_res[0].boxes:
                     conf = float(b.conf.item())
-                    if conf >= 0.20:
+                    if conf >= 0.38:
                         cls_id = int(b.cls.item())
                         cls_name = garbage_model.names.get(cls_id, "trash")
                         waste_boxes.append({
@@ -219,11 +219,11 @@ def detect_civic_hazards(pil_img: Image.Image, np_img: np.ndarray) -> dict:
     # 2B. YOLOv8 General COCO Waste & Litter Detection (bottles, cups, bags, bowls, food items)
     if general_model:
         try:
-            w_res = general_model.predict(source=pil_img, conf=0.22, verbose=False)
+            w_res = general_model.predict(source=pil_img, conf=0.35, verbose=False)
             if w_res and len(w_res) > 0 and w_res[0].boxes:
                 for b in w_res[0].boxes:
                     conf = float(b.conf.item())
-                    if conf >= 0.22:
+                    if conf >= 0.35:
                         cls_id = int(b.cls.item())
                         cls_name = general_model.names.get(cls_id, "")
                         if cls_name in COCO_WASTE_CLASSES or "bag" in cls_name:
@@ -245,7 +245,7 @@ def detect_civic_hazards(pil_img: Image.Image, np_img: np.ndarray) -> dict:
         xmax = max(b["xyxyn"][2] for b in waste_boxes)
         ymax = max(b["xyxyn"][3] for b in waste_boxes)
         top_g_conf = waste_boxes[0]["conf"]
-        calibrated_conf = min(0.96, top_g_conf + 0.12 * min(len(waste_boxes), 3))
+        calibrated_conf = min(0.95, top_g_conf + 0.05 * min(len(waste_boxes) - 1, 2))
         garbage_candidate = {
             "category": "Garbage",
             "raw_class": waste_boxes[0]["raw_class"],
