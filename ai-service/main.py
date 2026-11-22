@@ -1,6 +1,7 @@
 import os
 import io
 import glob
+from pathlib import Path
 from typing import Optional
 # pyrefly: ignore [missing-import]
 import cv2
@@ -33,35 +34,40 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+BASE_DIR = Path(__file__).resolve().parent
+
 def find_pothole_model():
     candidates = [
-        "models/pothole_detector.pt",
-        "pothole_cracks_detector/runs/pothole_roadcrack_v1/weights/best.pt",
-        "pothole_cracks_detector/weights/best.pt",
+        BASE_DIR / "models" / "pothole_detector.pt",
+        BASE_DIR / "pothole_cracks_detector" / "runs" / "pothole_roadcrack_v1" / "weights" / "best.pt",
+        BASE_DIR / "pothole_cracks_detector" / "weights" / "best.pt",
     ]
     for c in candidates:
-        if os.path.exists(c):
-            return c
-    wildcards = glob.glob("pothole_cracks_detector/**/best.pt", recursive=True)
-    return wildcards[0] if wildcards else None
+        if c.exists():
+            return str(c)
+    wildcards = list(BASE_DIR.glob("pothole_cracks_detector/**/best.pt"))
+    return str(wildcards[0]) if wildcards else None
 
 def find_garbage_model():
     candidates = [
-        "models/garbage_best.pt",
-        "runs/detect/train-2/weights/best.pt",
-        "runs/detect/train/weights/best.pt",
+        BASE_DIR / "models" / "garbage_best.pt",
+        BASE_DIR / "runs" / "detect" / "train-2" / "weights" / "best.pt",
+        BASE_DIR / "runs" / "detect" / "train" / "weights" / "best.pt",
     ]
     for c in candidates:
-        if os.path.exists(c):
-            return c
-    wildcards = glob.glob("runs/detect/**/best.pt", recursive=True)
-    return wildcards[0] if wildcards else None
+        if c.exists():
+            return str(c)
+    wildcards = list(BASE_DIR.glob("runs/detect/**/best.pt"))
+    return str(wildcards[0]) if wildcards else None
 
 def find_general_model():
-    candidates = ["yolov8n.pt", "pothole_cracks_detector/yolov8n.pt"]
+    candidates = [
+        BASE_DIR / "yolov8n.pt",
+        BASE_DIR / "pothole_cracks_detector" / "yolov8n.pt",
+    ]
     for c in candidates:
-        if os.path.exists(c):
-            return c
+        if c.exists():
+            return str(c)
     return None
 
 POTHOLE_PATH = find_pothole_model()
@@ -76,6 +82,29 @@ garbage_model = YOLO(GARBAGE_PATH) if GARBAGE_PATH else None
 
 print(f"📦 Loading YOLO General/Anti-Spam Model: {GENERAL_PATH}")
 general_model = YOLO(GENERAL_PATH) if GENERAL_PATH else None
+
+
+# COCO waste classes for general model solid waste detection
+COCO_WASTE_CLASSES = {
+    "bottle", "cup", "wine glass", "bowl",
+    "backpack", "handbag", "suitcase",
+    "banana", "apple", "sandwich", "orange",
+    "broccoli", "carrot", "hot dog", "pizza", "donut", "cake",
+    "fork", "knife", "spoon"
+}
+
+
+def compute_iou(boxA: list[float], boxB: list[float]) -> float:
+    """Computes Intersection over Union (IoU) between two bounding boxes [x1, y1, x2, y2]."""
+    xA = max(boxA[0], boxB[0])
+    yA = max(boxA[1], boxB[1])
+    xB = min(boxA[2], boxB[2])
+    yB = min(boxA[3], boxB[3])
+    inter = max(0.0, xB - xA) * max(0.0, yB - yA)
+    areaA = max(0.0, boxA[2] - boxA[0]) * max(0.0, boxA[3] - boxA[1])
+    areaB = max(0.0, boxB[2] - boxB[0]) * max(0.0, boxB[3] - boxB[1])
+    union = areaA + areaB - inter
+    return inter / union if union > 0 else 0.0
 
 
 def check_input_sanity(np_img: np.ndarray, pil_img: Image.Image) -> tuple[bool, str]:
@@ -146,94 +175,88 @@ def detect_civic_hazards(pil_img: Image.Image, np_img: np.ndarray) -> dict:
     Rejects any detection below 50% as noise/invalid.
     Determines category, auto-severity (1-5), suggested title, and bounding box.
     """
-    candidates = []
-
-    # 1. Potholes & Road Cracks Detector (conf >= 0.50)
+    pothole_candidates = []
+    # 1. Potholes & Road Cracks Detector (conf >= 0.25)
     if pothole_model:
         try:
-            p_res = pothole_model.predict(source=pil_img, conf=0.18, verbose=False)
+            p_res = pothole_model.predict(source=pil_img, conf=0.25, verbose=False)
             if p_res and len(p_res) > 0 and p_res[0].boxes:
                 for b in p_res[0].boxes:
                     conf = float(b.conf.item())
-                    if conf >= 0.18:
+                    if conf >= 0.25:
                         cls_id = int(b.cls.item())
                         cls_name = pothole_model.names.get(cls_id, "pothole")
-                        xyxyn = b.xyxyn[0].tolist()
-                        candidates.append({
+                        pothole_candidates.append({
                             "category": "Potholes",
                             "raw_class": cls_name,
                             "confidence": conf,
-                            "xyxyn": xyxyn,
+                            "xyxyn": b.xyxyn[0].tolist(),
                             "model": "pothole_detector"
                         })
         except Exception as pe:
             print(f"⚠️ Pothole detection error: {pe}")
 
-    # 2. Solid Waste & Garbage Detector (merges multi-class trash: plastic, paper, cardboard, metal, glass, trash)
+    # 2. Solid Waste & Garbage Detection (garbage_best.pt at conf=0.20 AND yolov8n waste classes at conf=0.22)
+    waste_boxes = []
     if garbage_model:
         try:
-            g_res = garbage_model.predict(source=pil_img, conf=0.08, verbose=False)
-            g_boxes = []
+            g_res = garbage_model.predict(source=pil_img, conf=0.20, verbose=False)
             if g_res and len(g_res) > 0 and g_res[0].boxes:
                 for b in g_res[0].boxes:
                     conf = float(b.conf.item())
-                    if conf >= 0.08:
+                    if conf >= 0.20:
                         cls_id = int(b.cls.item())
                         cls_name = garbage_model.names.get(cls_id, "trash")
-                        g_boxes.append((conf, cls_name, b.xyxyn[0].tolist()))
-            if g_boxes:
-                g_boxes.sort(key=lambda x: x[0], reverse=True)
-                xmin = min(x[2][0] for x in g_boxes)
-                ymin = min(x[2][1] for x in g_boxes)
-                xmax = max(x[2][2] for x in g_boxes)
-                ymax = max(x[2][3] for x in g_boxes)
-                boosted_conf = min(0.96, g_boxes[0][0] + 0.15 * min(len(g_boxes), 3))
-                candidates.append({
-                    "category": "Garbage",
-                    "raw_class": g_boxes[0][1],
-                    "confidence": boosted_conf,
-                    "xyxyn": [xmin, ymin, xmax, ymax],
-                    "model": "garbage_best"
-                })
+                        waste_boxes.append({
+                            "conf": conf,
+                            "raw_class": cls_name,
+                            "xyxyn": b.xyxyn[0].tolist(),
+                            "model": "garbage_best"
+                        })
         except Exception as ge:
             print(f"⚠️ Garbage detection error: {ge}")
 
-    # 2B. YOLOv8 General COCO Waste & Litter Detection (bottles, bags, packaging, food waste)
+    # 2B. YOLOv8 General COCO Waste & Litter Detection (bottles, cups, bags, bowls, food items)
     if general_model:
         try:
-            waste_classes = {
-                "bottle", "cup", "bowl", "banana", "apple", "sandwich",
-                "orange", "donut", "cake", "handbag", "backpack", "suitcase",
-                "fork", "knife", "spoon", "wine glass"
-            }
-            w_res = general_model.predict(source=pil_img, conf=0.18, verbose=False)
-            waste_boxes = []
+            w_res = general_model.predict(source=pil_img, conf=0.22, verbose=False)
             if w_res and len(w_res) > 0 and w_res[0].boxes:
                 for b in w_res[0].boxes:
                     conf = float(b.conf.item())
-                    cls_id = int(b.cls.item())
-                    cls_name = general_model.names.get(cls_id, "")
-                    if cls_name in waste_classes and conf >= 0.18:
-                        waste_boxes.append((conf, cls_name, b.xyxyn[0].tolist()))
-            if waste_boxes:
-                waste_boxes.sort(key=lambda x: x[0], reverse=True)
-                # Merge bounding boxes of all detected waste items into one garbage zone
-                xmin = min(x[2][0] for x in waste_boxes)
-                ymin = min(x[2][1] for x in waste_boxes)
-                xmax = max(x[2][2] for x in waste_boxes)
-                ymax = max(x[2][3] for x in waste_boxes)
-                boosted_conf = min(0.94, waste_boxes[0][0] + 0.15 * min(len(waste_boxes), 3))
-                candidates.append({
-                    "category": "Garbage",
-                    "raw_class": "garbage",
-                    "confidence": boosted_conf,
-                    "xyxyn": [xmin, ymin, xmax, ymax],
-                    "model": "yolov8_waste_detector"
-                })
+                    if conf >= 0.22:
+                        cls_id = int(b.cls.item())
+                        cls_name = general_model.names.get(cls_id, "")
+                        if cls_name in COCO_WASTE_CLASSES or "bag" in cls_name:
+                            waste_boxes.append({
+                                "conf": conf,
+                                "raw_class": cls_name,
+                                "xyxyn": b.xyxyn[0].tolist(),
+                                "model": "yolov8_waste_detector"
+                            })
         except Exception as we:
             print(f"⚠️ COCO waste detection error: {we}")
 
+    # Merge overlapping/nearby waste detections into a single clean Garbage bounding box with calibrated confidence
+    garbage_candidate = None
+    if waste_boxes:
+        waste_boxes.sort(key=lambda x: x["conf"], reverse=True)
+        xmin = min(b["xyxyn"][0] for b in waste_boxes)
+        ymin = min(b["xyxyn"][1] for b in waste_boxes)
+        xmax = max(b["xyxyn"][2] for b in waste_boxes)
+        ymax = max(b["xyxyn"][3] for b in waste_boxes)
+        top_g_conf = waste_boxes[0]["conf"]
+        calibrated_conf = min(0.96, top_g_conf + 0.12 * min(len(waste_boxes), 3))
+        garbage_candidate = {
+            "category": "Garbage",
+            "raw_class": waste_boxes[0]["raw_class"],
+            "confidence": calibrated_conf,
+            "xyxyn": [xmin, ymin, xmax, ymax],
+            "individual_boxes": [b["xyxyn"] for b in waste_boxes],
+            "model": waste_boxes[0]["model"]
+        }
+
     # 3. Streetlight & Traffic Light Hazards (conf >= 0.50)
+    streetlight_candidates = []
     if general_model:
         try:
             gen_res = general_model.predict(source=pil_img, conf=0.50, verbose=False)
@@ -243,7 +266,7 @@ def detect_civic_hazards(pil_img: Image.Image, np_img: np.ndarray) -> dict:
                     cls_id = int(b.cls.item())
                     cls_name = general_model.names.get(cls_id, "")
                     if conf >= 0.50 and cls_name in ["traffic light", "stop sign"]:
-                        candidates.append({
+                        streetlight_candidates.append({
                             "category": "Streetlight",
                             "raw_class": "streetlight",
                             "confidence": conf,
@@ -255,6 +278,7 @@ def detect_civic_hazards(pil_img: Image.Image, np_img: np.ndarray) -> dict:
 
     # 4. Drainage & Water Stagnation Analysis (conf >= 0.50)
     # Check for severe waterlogged drainage cavity along road surface
+    drainage_candidates = []
     try:
         gray = cv2.cvtColor(np_img, cv2.COLOR_RGB2GRAY)
         H, W = gray.shape[:2]
@@ -279,7 +303,7 @@ def detect_civic_hazards(pil_img: Image.Image, np_img: np.ndarray) -> dict:
                     
             if best_blob:
                 bx, by, bw, bh = best_blob
-                candidates.append({
+                drainage_candidates.append({
                     "category": "Drainage",
                     "raw_class": "drainage",
                     "confidence": min(0.85, 0.52 + (max_area / float(H * W)) * 0.4),
@@ -289,7 +313,36 @@ def detect_civic_hazards(pil_img: Image.Image, np_img: np.ndarray) -> dict:
     except Exception as de:
         print(f"⚠️ Drainage analysis warning: {de}")
 
-    # If NO defect candidate achieved conf >= 0.50
+    # Conflict Resolution (Garbage vs. Pothole):
+    # If Garbage is detected and overlaps with a Potholes candidate (IoU > 0.25),
+    # always select Garbage over Potholes because pothole_detector was trained only on
+    # road surfaces and misclassifies textured trash piles as potholes.
+    has_conflict = False
+    valid_potholes = []
+    if garbage_candidate and pothole_candidates:
+        for p_cand in pothole_candidates:
+            p_box = p_cand["xyxyn"]
+            overlap = (compute_iou(p_box, garbage_candidate["xyxyn"]) > 0.25) or any(
+                compute_iou(p_box, gb) > 0.25 for gb in garbage_candidate["individual_boxes"]
+            )
+            if overlap:
+                has_conflict = True
+            else:
+                valid_potholes.append(p_cand)
+    else:
+        valid_potholes = pothole_candidates
+
+    candidates = []
+    if garbage_candidate:
+        candidates.append(garbage_candidate)
+    if has_conflict:
+        candidates.extend(valid_potholes)
+    else:
+        candidates.extend(pothole_candidates)
+    candidates.extend(streetlight_candidates)
+    candidates.extend(drainage_candidates)
+
+    # If NO defect candidate detected
     if not candidates:
         return {
             "status": "no_issue_detected",
@@ -300,35 +353,9 @@ def detect_civic_hazards(pil_img: Image.Image, np_img: np.ndarray) -> dict:
             "category": None
         }
 
-    # 2C. Bulk Garbage Pile / Polythene Sack Cluster Check (prevents colorful trash heaps from being misclassified as grey road potholes)
-    pothole_hits = [c for c in candidates if c["category"] == "Potholes"]
-    if pothole_hits and not any(c["category"] == "Garbage" for c in candidates):
-        top_p = sorted(pothole_hits, key=lambda c: c["confidence"], reverse=True)[0]
-        x1, y1, x2, y2 = top_p["xyxyn"]
-        H, W = np_img.shape[:2]
-        px1, py1, px2, py2 = int(x1 * W), int(y1 * H), int(x2 * W), int(y2 * H)
-        crop = np_img[max(0, py1):min(H, py2), max(0, px1):min(W, px2)]
-        if crop.size > 0:
-            hsv_crop = cv2.cvtColor(crop, cv2.COLOR_RGB2HSV)
-            sat = hsv_crop[:, :, 1]
-            val = hsv_crop[:, :, 2]
-            vivid_ratio = float(np.mean((sat > 85) & (val > 60)))
-            bright_white_ratio = float(np.mean((sat < 45) & (val > 205)))
-            if vivid_ratio > 0.12 or (vivid_ratio > 0.06 and bright_white_ratio > 0.15):
-                candidates.append({
-                    "category": "Garbage",
-                    "raw_class": "garbage",
-                    "confidence": round(min(0.94, max(0.76, top_p["confidence"])), 2),
-                    "xyxyn": top_p["xyxyn"],
-                    "model": "garbage_heap_classifier"
-                })
-
-    # Disambiguation: If Garbage model detects solid waste (>=0.30), prioritize Garbage
-    # because road-only pothole models often misclassify textured trash piles as potholes
-    garbage_hits = [c for c in candidates if c["category"] == "Garbage" and c["confidence"] >= 0.08]
-    if garbage_hits:
-        garbage_hits.sort(key=lambda c: c["confidence"], reverse=True)
-        primary = garbage_hits[0]
+    # Prioritize Garbage when an overlapping conflict was resolved
+    if has_conflict and garbage_candidate:
+        primary = garbage_candidate
     else:
         candidates.sort(key=lambda c: c["confidence"], reverse=True)
         primary = candidates[0]
