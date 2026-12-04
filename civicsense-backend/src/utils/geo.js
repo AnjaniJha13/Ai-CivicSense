@@ -43,11 +43,12 @@ export function getDefaultSeverity(category) {
 
 const TERMINAL_STATUSES = ["resolved_pending_validation", "closed", "reopened"];
 
-// Derives the *effective* status/escalation purely from timestamps & category SLA:
-// - Drainage: 24 hours (Level 5 Emergency)
-// - Streetlight: 48 hours (Level 3)
-// - Potholes: 48 hours (Level 4)
-// - Garbage: 72 hours (Level 2)
+export const MAX_ESCALATION_LEVEL = 3;
+
+// Derives the *effective* status/escalation purely from timestamps & category SLA.
+// effectiveLevel = min(MAX_ESCALATION_LEVEL, storedLevel + floor(hoursSinceAction / slaHours)):
+// the same k-step jump the cron sweep in jobs/escalation.js persists, so a read between two
+// sweeps and a read right after a sweep agree.
 export function deriveEscalation(complaint) {
   if (!complaint) return { effectiveStatus: "submitted", effectiveLevel: 0, hoursSinceAction: 0 };
   if (TERMINAL_STATUSES.includes(complaint.status)) {
@@ -57,7 +58,7 @@ export function deriveEscalation(complaint) {
   const hoursSinceAction = Math.max(0, (Date.now() - new Date(lastAction).getTime()) / 3600000);
   const slaHours = getCategorySLAHours(complaint.category);
   const extraEscalations = Math.floor(hoursSinceAction / slaHours);
-  const effectiveLevel = Math.min(3, (complaint.escalation_level ?? complaint.escalationLevel ?? 0) + extraEscalations);
+  const effectiveLevel = Math.min(MAX_ESCALATION_LEVEL, (complaint.escalation_level ?? complaint.escalationLevel ?? 0) + extraEscalations);
   const effectiveStatus = effectiveLevel > (complaint.escalation_level ?? complaint.escalationLevel ?? 0) ? "escalated" : complaint.status;
   return { effectiveStatus, effectiveLevel, hoursSinceAction };
 }
