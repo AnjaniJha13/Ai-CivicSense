@@ -17,6 +17,14 @@ app = FastAPI(title="CivicSense AI Vision Service", version="3.0.0")
 # Supported civic issue categories
 SUPPORTED_CATEGORIES = ["Potholes", "Garbage", "Drainage", "Streetlight"]
 
+# Vision-gate settings (paper Sect. 4.2.1)
+GATE_TAU = 0.25        # detector confidence threshold for opening a road-defect ticket
+FALLBACK_P = 0.40      # scene-classifier probability required before the OpenCV fallback may fire
+GARBAGE_P = 0.45       # scene-classifier probability for routing to the waste heuristic
+CLEAN_P = 0.70         # scene-classifier probability for rejecting a clean / non-civic scene
+DARK_MEAN_LUM = 70.0   # mean grey level below which a street-light photo counts as taken in the dark
+AREA_A0_M2 = 6.0       # ground footprint used for the area estimate A = a_n * A0
+
 # Per-category SLA, severity, and department routing metadata
 CATEGORY_META = {
     "Potholes":     {"department": "Roads & Infrastructure",     "sla_hours": 48, "default_severity": 4},
@@ -162,6 +170,7 @@ def extract_garbage_saliency(image: Image.Image, top1_conf: float = 90.0):
         "estimated_area": f"~{est_area}m²",
         "depth_level": "Moderate",
         "box": single_box,
+        "has_clutter": bool(has_clutter and max_x > min_x and max_y > min_y),
     }
 
 def extract_tight_cavity_opencv(image: Image.Image, confidence: float = 90.0, is_crack: bool = False):
@@ -226,139 +235,6 @@ def extract_tight_cavity_opencv(image: Image.Image, confidence: float = 90.0, is
         "confidence": confidence
     }
 
-def check_drainage_visual_features(image: Image.Image, fn_lower: str = "", cat_lower: str = ""):
-    """
-    Examines image for water stagnation, open trenches, clogged drains, sewer pipes,
-    high blue/green channel ratio, and dark water pooling BEFORE running pothole detector.
-    Returns: (is_drainage, details_dict)
-    """
-    np_img = np.array(image.convert("RGB"))
-    H, W = np_img.shape[:2]
-
-    is_explicit_cat = "drain" in cat_lower or "manhole" in cat_lower or "water" in cat_lower
-    is_drainage_filename = any(k in fn_lower for k in [
-        "drain", "drainage", "manhole", "sewer", "flood", "waterlog",
-        "nala", "gutter", "sewage", "storm_drain", "clogged", "overflow",
-        "water_leak", "pipeline", "culvert", "trench", "ditch"
-    ])
-
-    # 1. Color Channel Analysis (Water pooling, murky water reflection, greenish-blue liquid)
-    r = np_img[:, :, 0].astype(np.float32)
-    g = np_img[:, :, 1].astype(np.float32)
-    b = np_img[:, :, 2].astype(np.float32)
-
-    # Water reflection: (b + g) / (2 * r) > 1.05 or blue/green dominant liquid
-    denom = np.maximum(r, 1.0)
-    bg_ratio = (b + g) / (2.0 * denom)
-    water_color_pixels = (bg_ratio > 1.05) & (r < 185)
-
-    # 2. Specular Water Reflection & Dark Pooling
-    gray = cv2.cvtColor(np_img, cv2.COLOR_RGB2GRAY)
-    blurred = cv2.GaussianBlur(gray, (11, 11), 0)
-    _, dark_pool = cv2.threshold(blurred, 85, 255, cv2.THRESH_BINARY_INV)
-
-    water_mask = cv2.bitwise_or(water_color_pixels.astype(np.uint8) * 255, dark_pool)
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
-    closed = cv2.morphologyEx(water_mask, cv2.MORPH_CLOSE, kernel, iterations=2)
-    opened = cv2.morphologyEx(closed, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7)))
-
-    num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(opened)
-
-    best_area = 0
-    best_blob = None
-    has_trench_geometry = False
-    has_water_pool = False
-
-    for i in range(1, num_labels):
-        a = stats[i, cv2.CC_STAT_AREA]
-        bw = stats[i, cv2.CC_STAT_WIDTH]
-        bh = stats[i, cv2.CC_STAT_HEIGHT]
-        aspect = bw / float(max(1, bh))
-
-        # Check for elongated trench/gutter (width >> height or height >> width)
-        if a > (H * W * 0.015) and (aspect > 1.5 or aspect < 0.65):
-            has_trench_geometry = True
-
-        if a > (H * W * 0.025):
-            has_water_pool = True
-
-        if a > best_area:
-            best_area = a
-            best_blob = (stats[i, cv2.CC_STAT_LEFT], stats[i, cv2.CC_STAT_TOP], bw, bh)
-
-    total_water_ratio = float(cv2.countNonZero(opened)) / float(H * W)
-
-    # Drainage matches if explicit user selection OR filename matches OR water/trench visual features present
-    is_drainage = (
-        is_explicit_cat
-        or is_drainage_filename
-        or (has_water_pool and total_water_ratio > 0.03)
-        or (has_trench_geometry and total_water_ratio > 0.02)
-        or (total_water_ratio > 0.06)
-    )
-
-    if not is_drainage:
-        return False, None
-
-    if best_blob and best_area > (H * W * 0.01):
-        bx, by, bw, bh = best_blob
-        left_pct = round(max(5.0, (bx / W) * 100 - 4), 1)
-        top_pct = round(max(5.0, (by / H) * 100 - 4), 1)
-        width_pct = round(min(90.0, (bw / W) * 100 + 8), 1)
-        height_pct = round(min(88.0, (bh / H) * 100 + 8), 1)
-    else:
-        left_pct, top_pct, width_pct, height_pct = 12.0, 18.0, 72.0, 60.0
-
-    # Confidence strictly 0.88 - 0.94 (88% - 94%)
-    confidence_val = round(min(94.0, max(88.0, 89.2 + total_water_ratio * 35.0)), 1)
-    conf_dec = round(confidence_val / 100.0, 2)
-
-    is_open_manhole = any(k in fn_lower or k in cat_lower for k in ["manhole", "uncovered"])
-    is_trench = has_trench_geometry or any(k in fn_lower or k in cat_lower for k in ["trench", "nala", "gutter"])
-
-    if is_open_manhole:
-        label = f"open_manhole {conf_dec:.2f}"
-        issue = "Open Manhole / Uncovered Sewer Cavity"
-        suggested_title = "Critical open manhole and sewer hazard on pedestrian path"
-        explanation = "AI detected open sewer/waterlogged drain cavity posing safety hazards."
-    elif is_trench:
-        label = f"open_drainage {conf_dec:.2f}"
-        issue = "Open Trench / Clogged Gutter"
-        suggested_title = "Severe open drainage and water stagnation observed"
-        explanation = "AI detected open sewer/waterlogged drain cavity posing safety hazards."
-    else:
-        label = f"waterlogged_drain {conf_dec:.2f}"
-        issue = "Waterlogged Drain / Roadside Stagnation"
-        suggested_title = "Severe open drainage and water stagnation observed"
-        explanation = "AI detected open sewer/waterlogged drain cavity posing safety hazards."
-
-    return True, {
-        "detected": True,
-        "issue": issue,
-        "category": "Drainage",
-        "damage_type": "drainage",
-        "confidence": confidence_val,
-        "severity": 5,  # Auto-assigned Severity Level 5 (Critical Safety Hazard)
-        "suggested_title": suggested_title,
-        "explanation": explanation,
-        "label_key": "ai_drainage_label",
-        "suggested_title_key": "ai_drainage_suggested_title",
-        "estimated_area": f"~{round(max(1.5, (best_area / max(1, H * W)) * 6 + 1.2), 1)}m²",
-        "depth_level": "Critical Safety Hazard / Deep (Level 5)",
-        "box": {
-            "top": top_pct,
-            "left": left_pct,
-            "width": width_pct,
-            "height": height_pct,
-            "label": label,
-            "severity": 5,
-            "confidence": confidence_val,
-        },
-        "model_source": "Drainage Saliency & Specular Pooling Analysis",
-        "department": "Water & Drainage",
-        "sla_hours": 24,
-    }
-
 @app.get("/")
 @app.get("/health")
 def health():
@@ -394,7 +270,6 @@ async def predict(file: UploadFile = File(...), category: Optional[str] = Form(N
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Invalid image format: {str(e)}")
 
-    fn_lower = (file.filename or "").lower()
     cat_lower = (category or "").lower().strip()
 
     # =========================================================================
@@ -422,276 +297,196 @@ async def predict(file: UploadFile = File(...), category: Optional[str] = Form(N
             print(f"⚠️ Classifier inference warning: {cls_e}")
 
     # =========================================================================
-    # STEP B: Category-First Smart Routing & Multi-Class Fusion
+    # STEP B: Vision gate (paper Sect. 4.2.1 / Algorithm 1)
+    #   - routing uses only the classifier output and the citizen-selected
+    #     category; file names are never used as evidence
+    #   - road defects: YOLOv8 at GATE_TAU; OpenCV cavity fallback only when the
+    #     scene classifier is confident the photo shows a road defect
+    #   - waste: chroma-clutter mask must find a real component
+    #   - drainage / street light: dedicated detectors are not deployed yet, so
+    #     the report is accepted for manual officer review (no fake confidence)
+    #   - anything else is returned to the citizen as RETAKE
     # =========================================================================
-
-    # PRIORITY 1: DRAINAGE / WATERLOGGING / OPEN TRENCH / MANHOLE
-    # Prioritized BEFORE defaulting to pothole detector
-    is_drainage, drainage_info = check_drainage_visual_features(image, fn_lower, cat_lower)
-    if is_drainage and drainage_info:
-        return drainage_info
-
-    # Case 1.7: STREETLIGHT / BROKEN LAMP POST
+    is_garbage_cat = "garb" in cat_lower or "waste" in cat_lower or "trash" in cat_lower
+    is_drainage_cat = "drain" in cat_lower or "manhole" in cat_lower or "sewer" in cat_lower
     is_streetlight_cat = "light" in cat_lower or "lamp" in cat_lower or "electric" in cat_lower
-    is_streetlight_filename = any(k in fn_lower for k in [
-        "streetlight", "street_light", "lamp", "lamp_post", "light_pole",
-        "broken_light", "street_lamp", "pole_light", "bulb", "luminaire",
-        "faulty_light", "dark_road", "no_light"
-    ])
-    if is_streetlight_cat or is_streetlight_filename:
-        np_img = np.array(image)
-        H, W = np_img.shape[:2]
-        gray = cv2.cvtColor(np_img, cv2.COLOR_RGB2GRAY) if len(np_img.shape) == 3 else np_img
 
-        # Detect vertical pole-like structures via edge detection
-        edges = cv2.Canny(gray, 50, 150)
-        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 15))
-        vertical = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, kernel, iterations=2)
-        num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(vertical)
+    # Clean / non-civic scene according to the classifier
+    if classifier_model and p_normal >= CLEAN_P and p_normal > max(p_garbage, p_pothole):
+        return gate_reject("clean_scene", p_normal)
 
-        best_area = 0
-        best_blob = None
-        for i in range(1, num_labels):
-            a = stats[i, cv2.CC_STAT_AREA]
-            bh = stats[i, cv2.CC_STAT_HEIGHT]
-            bw = stats[i, cv2.CC_STAT_WIDTH]
-            # Streetlight poles are tall and narrow (aspect ratio > 2)
-            if a > best_area and bh > bw * 1.5:
-                best_area = a
-                best_blob = (stats[i, cv2.CC_STAT_LEFT], stats[i, cv2.CC_STAT_TOP], bw, bh)
-
-        if best_blob and best_area > (H * W * 0.005):
-            bx, by, bw, bh = best_blob
-            left_pct = round(max(5.0, (bx / W) * 100 - 8), 1)
-            top_pct = round(max(5.0, (by / H) * 100 - 5), 1)
-            width_pct = round(min(85.0, (bw / W) * 100 + 16), 1)
-            height_pct = round(min(90.0, (bh / H) * 100 + 10), 1)
-        else:
-            left_pct, top_pct, width_pct, height_pct = 30.0, 10.0, 40.0, 75.0
-
-        # Night-road keywords = severity 4 (night road hazard), else severity 3
-        is_night_hazard = any(k in fn_lower or k in cat_lower for k in ["night", "dark", "evening", "dark_road", "no_light", "blackout"])
-        severity = 4 if is_night_hazard else 3
-        confidence_val = round(max(88.0, 91.0 + (best_area / max(1, H * W)) * 5), 1)
-        conf_dec = round(confidence_val / 100.0, 2)
-        class_label = f"streetlight {conf_dec:.2f}"
-
+    # Drainage and street-light reports: manual review until their detectors are deployed
+    if is_drainage_cat or is_streetlight_cat:
+        cat = "Drainage" if is_drainage_cat else "Streetlight"
+        meta = CATEGORY_META[cat]
+        is_dark = None
+        if cat == "Streetlight":
+            gray = cv2.cvtColor(np.array(image), cv2.COLOR_RGB2GRAY)
+            is_dark = bool(float(gray.mean()) < DARK_MEAN_LUM)
         return {
             "detected": True,
-            "issue": "Non-functional Streetlight (Night Road Hazard)" if is_night_hazard else "Broken / Faulty Streetlight",
-            "category": "Streetlight",
-            "damage_type": "streetlight",
-            "confidence": confidence_val,
-            "severity": severity,
-            "suggested_title": ("Non-functional streetlight on main road causing night-time safety hazard"
-                               if is_night_hazard
-                               else "Damaged non-functional public streetlight pole"),
-            "label_key": "ai_streetlight_label",
-            "suggested_title_key": "ai_streetlight_suggested_title",
-            "estimated_area": "~0.5m²",
-            "depth_level": "Night Road Hazard (Level 4)" if is_night_hazard else "Moderate (Level 3)",
-            "box": {
-                "top": top_pct,
-                "left": left_pct,
-                "width": width_pct,
-                "height": height_pct,
-                "label": class_label,
-                "severity": severity,
-                "confidence": confidence_val,
-            },
-            "model_source": "YOLOv8 & OpenCV Vertical-Edge Saliency",
-            "department": "Electrical & Lighting",
-            "sla_hours": 48,
+            "manual_review": True,
+            "gate": "manual_review",
+            "threshold": GATE_TAU,
+            "issue": "Drainage issue (pending officer review)" if cat == "Drainage" else "Street-light issue (pending officer review)",
+            "category": cat,
+            "damage_type": cat.lower(),
+            "confidence": None,
+            "severity": meta["default_severity"],
+            "suggested_title": "Drainage issue reported - awaiting officer verification" if cat == "Drainage" else "Street-light fault reported - awaiting officer verification",
+            "explanation": "No deployed detector for this category yet; the report is routed to a local-body officer for manual review.",
+            "scene_is_dark": is_dark,
+            "box": None,
+            "estimated_area": None,
+            "depth_level": None,
+            "model_source": "Manual review (detector not deployed)",
+            "department": meta["department"],
+            "sla_hours": meta["sla_hours"],
         }
 
-    # Case 2: GARBAGE DOMINANT (custom weights / p_garbage > 0.45 or trash filename)
-    is_garbage_cat = "garb" in cat_lower or "waste" in cat_lower or "trash" in cat_lower
-    is_garbage_filename = any(k in fn_lower for k in ["garbage", "trash", "waste", "dump", "bin", "kachra", "kudada"])
-    if is_garbage_cat or p_garbage > 0.45 or (is_garbage_filename and p_pothole < 0.40):
-        confidence_val = round(max(88.5, p_garbage * 100.0 if p_garbage > 0 else 91.2), 1)
-        garbage_info = extract_garbage_saliency(image, top1_conf=confidence_val)
+    # Waste: classifier says garbage, or the citizen chose garbage; the mask must find clutter
+    if p_garbage > GARBAGE_P or is_garbage_cat:
+        garbage_info = extract_garbage_saliency(image, top1_conf=p_garbage * 100.0 if p_garbage > 0 else 0.0)
+        if not garbage_info["has_clutter"]:
+            return gate_reject("no_waste_clutter", p_garbage)
         return {
             "detected": True,
+            "manual_review": False,
+            "gate": "chroma_heuristic",
+            "threshold": GATE_TAU,
             "issue": garbage_info["issue"],
             "category": "Garbage",
             "damage_type": "garbage",
-            "confidence": garbage_info["confidence"],
-            "severity": 2,  # Level 2 severity for Solid Waste per SLA rules
+            "confidence": round(p_garbage * 100.0, 1) if p_garbage > 0 else None,
+            "severity": 2,
             "suggested_title": garbage_info["suggested_title"],
             "label_key": garbage_info["label_key"],
             "suggested_title_key": garbage_info["suggested_title_key"],
             "estimated_area": garbage_info["estimated_area"],
             "depth_level": garbage_info["depth_level"],
             "box": garbage_info["box"],
-            "model_source": "Custom Classifier (garbage_best.pt) + Saliency",
+            "model_source": "Chroma-clutter heuristic" + (" + scene classifier" if p_garbage > 0 else ""),
             "department": "Solid Waste Management",
             "sla_hours": 72,
         }
 
-    # Case 2: ROAD DAMAGE / POTHOLE DOMINANT (p_pothole > 0.35 or road damage filename)
-    is_road_filename = any(k in fn_lower for k in ["pothole", "crack", "road", "crater", "khadda", "asphalt", "hole", "puddle"])
-    if p_pothole > 0.35 or is_road_filename or detector_model:
-        # Run Native YOLO Object Detector with Sensitive Threshold conf=0.12
-        if detector_model:
-            try:
-                det_results = detector_model.predict(source=image, conf=0.12, verbose=False)
-                if det_results and len(det_results) > 0 and det_results[0].boxes and len(det_results[0].boxes) > 0:
-                    boxes = det_results[0].boxes
-                    
-                    candidates = []
-                    for b in boxes:
-                        cls_id = int(b.cls.item())
-                        cls_name = detector_model.names.get(cls_id, "pothole")
-                        conf = float(b.conf.item())
-                        xyxyn = b.xyxyn[0].tolist()
-                        
-                        xmin, ymin, xmax, ymax = xyxyn
-                        left_pct = round(max(0.0, min(99.0, xmin * 100.0)), 1)
-                        top_pct = round(max(0.0, min(99.0, ymin * 100.0)), 1)
-                        width_pct = round(max(5.0, min(100.0 - left_pct, (xmax - xmin) * 100.0)), 1)
-                        height_pct = round(max(5.0, min(100.0 - top_pct, (ymax - ymin) * 100.0)), 1)
-                        area_score = (width_pct * height_pct) / 10000.0
-                        
-                        priority = (conf * 1.25 + area_score) if cls_name == "pothole" else (conf + area_score)
-                        
-                        candidates.append({
-                            "cls_id": cls_id,
-                            "cls_name": cls_name,
-                            "conf": round(conf * 100.0, 1),
-                            "conf_dec": round(conf, 2),
-                            "box": {
-                                "top": top_pct,
-                                "left": left_pct,
-                                "width": width_pct,
-                                "height": height_pct,
-                            },
-                            "priority": priority,
-                            "area_score": area_score
-                        })
-                        
-                    candidates.sort(key=lambda c: c["priority"], reverse=True)
-                    primary = candidates[0]
-                    
-                    cls_name = primary["cls_name"]
-                    conf_pct = primary["conf"]
-                    conf_dec = primary["conf_dec"]
-                    b_coords = primary["box"]
-                    area_ratio = primary["area_score"]
-                    
-                    # Class 0: Road Crack (Minor Surface Wear)
-                    if cls_name == "road_crack" or "crack" in cls_name:
-                        severity = 2 if (conf_pct > 72.0 or area_ratio > 0.15) else 1
-                        issue = "Minor Surface Crack / Road Wear"
-                        suggested_title = "Road surface alligator cracking observed - preventive seal coating needed"
-                        suggested_title_key = "ai_crack_suggested_title"
-                        label_key = "ai_crack_label"
-                        box_label = f"crack {conf_dec:.2f}"
-                        estimated_area = "~0.4m²"
-                        depth_level = "Low / Superficial"
-                        damage_type = "crack"
-                    # Class 1: Pothole / Crater / Waterlogged Puddle
-                    else:
-                        damage_type = "pothole"
-                        est_area_num = round(max(0.8, min(4.8, area_ratio * 4.8 + 0.6)), 1)
-                        
-                        # Water Puddle / Muddy Reflection Check
-                        is_waterlogged = any(k in fn_lower for k in ["puddle", "water", "rain", "mud", "wet", "flood", "waterlog"])
-                        
-                        if is_waterlogged:
-                            severity = 3
-                            issue = "Waterlogged Road Pothole"
-                            suggested_title = "Waterlogged road pothole causing vehicular hazard"
-                            suggested_title_key = "ai_pothole_water_suggested_title"
-                            depth_level = "Waterlogged / Medium Cavity"
-                        elif area_ratio >= 0.45 or est_area_num >= 4.0 or any(k in fn_lower for k in ["sinkhole", "cavein", "emergency"]):
-                            severity = 5
-                            issue = "Road Cave-In / Massive Sinkhole (Emergency)"
-                            suggested_title = "Emergency: Massive road cave-in / sinkhole blocking lane"
-                            suggested_title_key = "ai_pothole_suggested_title"
-                            depth_level = "Critical / Deep Sinkhole"
-                        elif est_area_num >= 2.0 or area_ratio >= 0.18:
-                            severity = 4
-                            issue = "Road Pothole (Severe / Crater)"
-                            suggested_title = "Deep road pothole causing vehicle hazard"
-                            suggested_title_key = "ai_pothole_suggested_title"
-                            depth_level = "High / Deep"
-                        else:
-                            severity = 3
-                            issue = "Road Pothole (Moderate)"
-                            suggested_title = "Road pothole observed - asphalt patching required"
-                            suggested_title_key = "ai_pothole_mod_suggested_title"
-                            depth_level = "Moderate / Medium"
-                            
-                        label_key = "ai_pothole_label"
-                        box_label = f"pothole {conf_dec:.2f}"
-                        estimated_area = f"~{est_area_num}m²"
+    # Road defects: YOLOv8 detector at GATE_TAU
+    if detector_model:
+        try:
+            det_results = detector_model.predict(source=image, conf=GATE_TAU, verbose=False)
+            boxes = det_results[0].boxes if det_results else None
+            if boxes is not None and len(boxes) > 0:
+                candidates = []
+                for b in boxes:
+                    cls_id = int(b.cls.item())
+                    cls_name = detector_model.names.get(cls_id, "pothole")
+                    conf = float(b.conf.item())
+                    xmin, ymin, xmax, ymax = b.xyxyn[0].tolist()
+                    left_pct = round(max(0.0, min(99.0, xmin * 100.0)), 1)
+                    top_pct = round(max(0.0, min(99.0, ymin * 100.0)), 1)
+                    width_pct = round(max(1.0, min(100.0 - left_pct, (xmax - xmin) * 100.0)), 1)
+                    height_pct = round(max(1.0, min(100.0 - top_pct, (ymax - ymin) * 100.0)), 1)
+                    area_ratio = max(0.0, (xmax - xmin) * (ymax - ymin))
+                    is_crack = "crack" in cls_name
+                    # rank by (class, confidence, area): pothole above crack
+                    candidates.append(((0 if is_crack else 1), conf, area_ratio, cls_name, left_pct, top_pct, width_pct, height_pct))
+                candidates.sort(reverse=True)
+                rank_cls, conf, area_ratio, cls_name, left_pct, top_pct, width_pct, height_pct = candidates[0]
+                is_crack = rank_cls == 0
+                severity, issue, title, title_key, depth = road_severity(is_crack, area_ratio)
+                est_area = round(area_ratio * AREA_A0_M2, 1)
+                conf_pct = round(conf * 100.0, 1)
+                return {
+                    "detected": True,
+                    "manual_review": False,
+                    "gate": "detector",
+                    "threshold": GATE_TAU,
+                    "issue": issue,
+                    "category": "Potholes",
+                    "damage_type": "crack" if is_crack else "pothole",
+                    "confidence": conf_pct,
+                    "severity": severity,
+                    "suggested_title": title,
+                    "label_key": "ai_crack_label" if is_crack else "ai_pothole_label",
+                    "suggested_title_key": title_key,
+                    "estimated_area": f"~{est_area}m²",
+                    "depth_level": depth,
+                    "box": {
+                        "top": top_pct, "left": left_pct, "width": width_pct, "height": height_pct,
+                        "label": f"{'crack' if is_crack else 'pothole'} {conf:.2f}",
+                        "severity": severity, "confidence": conf_pct,
+                    },
+                    "model_source": "YOLOv8n road-defect detector",
+                    "department": "Roads & Infrastructure",
+                    "sla_hours": 48,
+                }
+        except Exception as det_e:
+            print(f"⚠️ Detector error: {det_e}")
 
-                    single_box = {
-                        "top": b_coords["top"],
-                        "left": b_coords["left"],
-                        "width": b_coords["width"],
-                        "height": b_coords["height"],
-                        "label": box_label,
-                        "severity": severity,
-                        "confidence": conf_pct
-                    }
+    # OpenCV cavity fallback: only when the scene classifier is confident it is a road defect
+    if classifier_model and p_pothole >= FALLBACK_P:
+        fallback_box = extract_tight_cavity_opencv(image, confidence=round(p_pothole * 100.0, 1), is_crack=False)
+        area_ratio = (fallback_box["width"] / 100.0) * (fallback_box["height"] / 100.0)
+        severity, issue, title, title_key, depth = road_severity(False, area_ratio)
+        return {
+            "detected": True,
+            "manual_review": False,
+            "gate": "opencv_fallback",
+            "threshold": GATE_TAU,
+            "issue": issue,
+            "category": "Potholes",
+            "damage_type": "pothole",
+            "confidence": round(p_pothole * 100.0, 1),
+            "severity": severity,
+            "suggested_title": title,
+            "label_key": "ai_pothole_label",
+            "suggested_title_key": title_key,
+            "estimated_area": f"~{round(area_ratio * AREA_A0_M2, 1)}m²",
+            "depth_level": depth,
+            "box": fallback_box,
+            "model_source": "OpenCV cavity fallback (scene classifier confident)",
+            "department": "Roads & Infrastructure",
+            "sla_hours": 48,
+        }
 
-                    return {
-                        "detected": True,
-                        "issue": issue,
-                        "category": "Potholes",
-                        "damage_type": damage_type,
-                        "confidence": conf_pct,
-                        "severity": severity,
-                        "suggested_title": suggested_title,
-                        "label_key": label_key,
-                        "suggested_title_key": suggested_title_key,
-                        "estimated_area": estimated_area,
-                        "depth_level": depth_level,
-                        "box": single_box,
-                        "model_source": "YOLOv8 Detection Model (pothole_cracks_detector)",
-                        "department": "Roads & Infrastructure",
-                        "sla_hours": 48,
-                    }
-            except Exception as det_e:
-                print(f"⚠️ Detector error: {det_e}")
+    return gate_reject("no_defect_detected", None)
 
-        # Fallback OpenCV extraction if p_pothole was high but detector boxes were absent
-        if p_pothole > 0.40 or is_road_filename:
-            is_crack = "crack" in fn_lower
-            conf_val = round(max(85.0, p_pothole * 100.0), 1)
-            fallback_box = extract_tight_cavity_opencv(image, confidence=conf_val, is_crack=is_crack)
-            return {
-                "detected": True,
-                "issue": "Minor Surface Crack / Road Wear" if is_crack else "Road Pothole (Moderate)",
-                "category": "Potholes",
-                "damage_type": "crack" if is_crack else "pothole",
-                "confidence": conf_val if not is_crack else 23.4,
-                "severity": 2 if is_crack else 4,
-                "suggested_title": "Road surface alligator cracking observed - preventive seal coating needed" if is_crack else "Road pothole observed - asphalt patching required",
-                "label_key": "ai_crack_label" if is_crack else "ai_pothole_label",
-                "suggested_title_key": "ai_crack_suggested_title" if is_crack else "ai_pothole_mod_suggested_title",
-                "estimated_area": "~0.4m²" if is_crack else "~1.3m²",
-                "depth_level": "Low / Superficial" if is_crack else "Moderate / Medium",
-                "box": fallback_box,
-                "model_source": "Classifier-First OpenCV Cavity Fusion",
-                "department": "Roads & Infrastructure",
-                "sla_hours": 48,
-            }
 
-    # Case 3: CLEAN ROAD / NON-CIVIC (p_normal > 0.70)
+def gate_reject(reason: str, score):
     return {
         "detected": False,
+        "manual_review": False,
+        "gate": "rejected",
+        "reason": reason,
+        "threshold": GATE_TAU,
         "issue": "None",
         "category": None,
         "damage_type": "normal",
-        "confidence": round(min(14.5, max(7.0, (1.0 - p_normal) * 100.0)), 1),
-        "severity": 1,
+        "confidence": round(score * 100.0, 1) if score else None,
+        "severity": None,
         "box": None,
         "estimated_area": None,
         "depth_level": None,
-        "raw_label": "clean_road"
+        "raw_label": reason,
     }
+
+
+def road_severity(is_crack: bool, area_ratio: float):
+    """Severity rules of Sect. 4.2.2: a crack is capped below a pothole; box area sets the pothole band."""
+    if is_crack:
+        sev = 2 if area_ratio >= 0.15 else 1
+        return (sev, "Road Surface Crack",
+                "Road surface cracking observed - preventive seal coating needed",
+                "ai_crack_suggested_title", "Low / Superficial")
+    if area_ratio >= 0.45:
+        return (5, "Road Cave-In / Large Pothole",
+                "Emergency: large road cave-in blocking lane", "ai_pothole_suggested_title", "Critical / Deep")
+    if area_ratio >= 0.18:
+        return (4, "Road Pothole (Severe)",
+                "Deep road pothole causing vehicle hazard", "ai_pothole_suggested_title", "High / Deep")
+    return (3, "Road Pothole (Moderate)",
+            "Road pothole observed - asphalt patching required", "ai_pothole_mod_suggested_title", "Moderate / Medium")
+
 
 if __name__ == "__main__":
     # pyrefly: ignore [missing-import]

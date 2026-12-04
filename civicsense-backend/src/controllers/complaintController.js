@@ -8,6 +8,26 @@ import { logAudit } from "./adminController.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
+const AI_SERVICE_URL = process.env.AI_SERVICE_URL || "http://localhost:8000";
+
+// Vision gate (requirement R1): a ticket opens only when the vision service confirms
+// an on-topic defect in the uploaded photograph. Runs server-side so it cannot be
+// bypassed by the client. Fails closed if the vision service is unreachable.
+async function runVisionGate(file, category) {
+  const form = new FormData();
+  const bytes = await fs.promises.readFile(file.path);
+  form.append("file", new Blob([bytes], { type: file.mimetype }), file.originalname || "evidence.jpg");
+  if (category) form.append("category", category);
+  let res;
+  try {
+    res = await fetch(`${AI_SERVICE_URL}/predict`, { method: "POST", body: form, signal: AbortSignal.timeout(15000) });
+  } catch (err) {
+    return { unavailable: true, error: err.message };
+  }
+  if (!res.ok) return { unavailable: true, error: `vision service HTTP ${res.status}` };
+  return res.json();
+}
+
 
 async function getPOIs() {
   const { rows } = await pool.query("SELECT name, type, lat, lng FROM points_of_interest");
@@ -170,8 +190,25 @@ export async function fileComplaint(req, res, next) {
       return res.status(400).json({ error: "category, lat, and lng are required" });
     }
 
+    if (!req.file) {
+      return res.status(400).json({ error: "A photograph of the issue is required to file a complaint." });
+    }
+    const gate = await runVisionGate(req.file, category);
+    if (gate.unavailable) {
+      fs.promises.unlink(req.file.path).catch(() => {});
+      return res.status(503).json({ error: "Photo verification service is unavailable. Please try again shortly.", detail: gate.error });
+    }
+    if (!gate.detected) {
+      fs.promises.unlink(req.file.path).catch(() => {});
+      return res.status(422).json({
+        error: "No civic issue could be verified in this photo. Please retake a clear photo of the problem.",
+        gate,
+      });
+    }
+    const gateSeverity = Number(gate.severity);
+
     const token = generateToken();
-    const imageUrl = req.file ? `/uploads/${req.file.filename}` : null;
+    const imageUrl = `/uploads/${req.file.filename}`;
     const audioUrl = audio_url || audio_base64 || audio || null;
 
     // Route to the department's most junior available officer for the demo:
@@ -193,7 +230,7 @@ export async function fileComplaint(req, res, next) {
           category,
           title || `${category} issue`,
           description || null,
-          Number(severity) || 3,
+          Number(severity) || (gateSeverity >= 1 && gateSeverity <= 5 ? gateSeverity : 3),
           Number(lat),
           Number(lng),
           imageUrl,
@@ -213,7 +250,7 @@ export async function fileComplaint(req, res, next) {
           category,
           title || `${category} issue`,
           description || null,
-          Number(severity) || 3,
+          Number(severity) || (gateSeverity >= 1 && gateSeverity <= 5 ? gateSeverity : 3),
           Number(lat),
           Number(lng),
           imageUrl,
@@ -227,7 +264,7 @@ export async function fileComplaint(req, res, next) {
       }
     }
 
-    await logAudit(req.user.name || "citizen", `Filed new complaint ${token}`);
+    await logAudit(req.user.name || "citizen", `Filed new complaint ${token} (vision gate: ${gate.gate}${gate.confidence != null ? `, ${gate.confidence}%` : ""})`);
 
     const pois = await getPOIs();
     res.status(201).json({ complaint: decorate(rows[0], pois) });

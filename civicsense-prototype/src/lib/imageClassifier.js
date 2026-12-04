@@ -118,7 +118,7 @@ async function classifyWithFastAPI(dataUrl, fileMeta = {}) {
         ? `streetlight ${confDecimal}`
         : `pothole ${confDecimal}`;
 
-      const singleBox = data.box || {
+      const singleBox = data.box || (data.manual_review ? null : {
         left: defaultBox.x,
         top: defaultBox.y,
         width: defaultBox.width,
@@ -126,14 +126,15 @@ async function classifyWithFastAPI(dataUrl, fileMeta = {}) {
         label: defaultLabel,
         severity: data.severity || (isDrainage ? 5 : (isCrack ? 1 : (isGarbage ? 2 : 4))),
         confidence: data.confidence || 90,
-      };
+      });
 
       return {
         isCivicAnomaly: true,
         category: cat,
         damageType: data.damage_type || (isDrainage ? "drainage" : (isStreetlight ? "streetlight" : (isCrack ? "crack" : "pothole"))),
         severity: data.severity || (isDrainage ? 5 : (isCrack ? 1 : (isGarbage ? 2 : (isStreetlight ? 3 : 4)))),
-        confidence: data.confidence || (isCrack ? 22.0 : 93.4),
+        confidence: data.confidence ?? null,
+        manualReview: Boolean(data.manual_review),
         box: singleBox,
         labelKey,
         suggestedTitleKey,
@@ -157,7 +158,7 @@ async function classifyWithFastAPI(dataUrl, fileMeta = {}) {
             ? "AI detected municipal solid waste clutter and garbage heap."
             : "AI verified road surface defect with high priority severity classification."
         ),
-        boxLabel: singleBox.label || defaultLabel,
+        boxLabel: singleBox?.label || defaultLabel,
         estimatedArea: data.estimated_area || (isCrack ? "~0.4m²" : (isGarbage ? "~2.4m²" : (isDrainage ? "~1.8m²" : "~1.4m²"))),
         depthLevel: data.depth_level || (isDrainage ? "Critical Safety Hazard (Level 5)" : (isCrack ? "Low / Superficial" : (isGarbage ? "Moderate" : "Moderate / Medium"))),
         anomalyDetails: {
@@ -708,6 +709,23 @@ export async function classifyCivicImage(dataUrl, fileMeta = {}) {
     // ignore & continue to fallback
   }
 
-  // 2. Fallback to client-side heuristics & canvas pixel analysis
-  return await classifyCivicImageLocal(dataUrl, fileMeta);
+  // 2. Vision service unreachable: do NOT approve the photo with client-side
+  // heuristics (file names / pixel colours are not evidence). The API runs the
+  // same gate server-side and will refuse the complaint until the service is back.
+  return {
+    isCivicAnomaly: false,
+    category: null,
+    severity: 1,
+    confidence: null,
+    box: null,
+    labelKey: "ai_no_anomaly_badge",
+    alertTitleKey: "ai_no_anomaly_title",
+    alertDescKey: "ai_no_anomaly_desc",
+    suggestedTitleKey: null,
+    suggestedTitle: "",
+    anomalyDetails: {
+      source: "Vision service unavailable - photo not verified",
+      rawLabel: "service_unavailable",
+    },
+  };
 }

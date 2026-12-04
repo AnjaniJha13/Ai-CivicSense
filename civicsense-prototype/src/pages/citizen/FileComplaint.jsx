@@ -422,7 +422,7 @@ export default function FileComplaint() {
                         : "bg-signal-100 text-signal-800 border-signal-300"
                     }`}
                   >
-                    {(t("ai_confidence_badge") !== "ai_confidence_badge" ? t("ai_confidence_badge") : "Confidence")} {detection.confidence}%
+                    {detection.confidence == null ? (detection.manualReview ? "Pending officer review" : "Not verified") : `${t("ai_confidence_badge") !== "ai_confidence_badge" ? t("ai_confidence_badge") : "Confidence"} ${detection.confidence}%`}
                   </span>
                 </div>
                 <p className="text-xs text-slate2 mt-1 leading-relaxed">
