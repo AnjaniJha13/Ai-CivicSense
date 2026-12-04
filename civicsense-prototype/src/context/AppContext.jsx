@@ -25,17 +25,6 @@ export const DEFAULT_COIN_TRANSACTIONS = [
     status: "settled",
   },
   {
-    id: "TXN-2026-538830",
-    type: "credit",
-    category: "bonus",
-    categoryKey: "rewards_cat_bonus",
-    title: "Complaint First Reporter Bonus (CVX-2026-538830)",
-    refToken: "CVX-2026-538830",
-    amount: 15,
-    timestamp: new Date(Date.now() - 18 * 3600 * 1000).toISOString(),
-    status: "settled",
-  },
-  {
     id: "TXN-2026-441092",
     type: "credit",
     category: "community",
@@ -99,17 +88,6 @@ export const DEFAULT_COIN_TRANSACTIONS = [
     refToken: "KYC-GOV-1187",
     amount: 50,
     timestamp: new Date(Date.now() - 150 * 3600 * 1000).toISOString(),
-    status: "settled",
-  },
-  {
-    id: "TXN-2026-000101",
-    type: "credit",
-    category: "bonus",
-    categoryKey: "rewards_cat_bonus",
-    title: "Complaint First Reporter Bonus (CVX-2026-000101)",
-    refToken: "CVX-2026-000101",
-    amount: 15,
-    timestamp: new Date(Date.now() - 180 * 3600 * 1000).toISOString(),
     status: "settled",
   },
   {
@@ -493,18 +471,8 @@ export function AppProvider({ children }) {
         const created = await api.complaints.file(draft);
         setComplaints((prev) => [created, ...prev]);
 
-        // Award first reporter bonus
-        addCoinTransaction({
-          id: `TXN-2026-${Math.floor(100000 + Math.random() * 900000)}`,
-          type: "credit",
-          category: "bonus",
-          categoryKey: "rewards_cat_bonus",
-          title: `Complaint First Reporter Bonus (${created.token})`,
-          refToken: created.token,
-          amount: 15,
-          timestamp: new Date().toISOString(),
-          status: "settled",
-        });
+        // No reward on submission (requirement R6): points are credited only when
+        // the citizen confirms a resolution, so rewards do not encourage report volume.
 
         try {
           const freshUser = await api.auth.getMe();
@@ -520,7 +488,7 @@ export function AppProvider({ children }) {
         setLoading(false);
       }
     },
-    [addCoinTransaction]
+    []
   );
 
   const resolveComplaint = useCallback(async (token, note, resolutionImage = null) => {
